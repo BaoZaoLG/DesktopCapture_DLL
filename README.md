@@ -1,347 +1,578 @@
-# DesktopCapture.dll 逆向分析记录
+# Chaoxing Exam 屏幕捕获链路逆向分析报告
 
-分析时间：2026-06-10  
-样本：`D:\chaoxing Exam\DesktopCapture.dll`  
-IDA 工程：`D:\chaoxing Exam\DesktopCapture.dll.i64`
+## 1. 分析对象
 
-这份记录是我对 `DesktopCapture.dll` 做静态逆向后的整理。主要目的是弄清楚它到底采集什么、怎么采集、画面往哪里走，以及后续如果继续查宿主程序应该从哪里下手。
-
-## 1. 样本基本信息
-
-| 项 | 内容 |
-|---|---|
-| 文件名 | `DesktopCapture.dll` |
-| 文件路径 | `D:\chaoxing Exam\DesktopCapture.dll` |
-| 文件大小 | `73,728` bytes |
-| 架构 | x86 / PE32 |
-| ImageBase | `0x10000000` |
-| MD5 | `6b8d4ce9e8aa0f9e9303b531a1a17113` |
-| SHA256 | `b8af91b25056282cb5807eab901485fd82bf386095e7ad544436e17de4696c04` |
-| 文件时间 | `2024-09-10 14:17:50` |
-| PDB 路径 | `D:\RKChaoXing\MediaRecoder\x86\Release\DesktopCapture.pdb` |
-
-PE 节表：
-
-| Section | RVA | VirtualSize | RawSize | RawPtr |
-|---|---:|---:|---:|---:|
-| `.text` | `0x1000` | `0xC49B` | `0xC600` | `0x400` |
-| `.rdata` | `0xE000` | `0x3C30` | `0x3E00` | `0xCA00` |
-| `.data` | `0x12000` | `0x854` | `0x600` | `0x10800` |
-| `.rsrc` | `0x13000` | `0x540` | `0x600` | `0x10E00` |
-| `.reloc` | `0x14000` | `0xB94` | `0xC00` | `0x11400` |
-
-## 2. 一句话结论
-
-这是一个桌面画面采集 DLL。它本身负责枚举显示器、选择采集源、抓屏、封装帧数据，然后把帧通过回调交给宿主程序传进来的 `data_sink`。
-
-我没有在这个 DLL 里看到网络上传、注册表持久化、注入、提权或者把截图直接落盘的逻辑。也就是说，这个 DLL 更像“采集模块”，不是完整的上传模块。真正把画面发到哪，应该在调用它的主程序里继续查。
-
-## 3. 导出接口
-
-IDA 里能看到几个核心导出，基本就是创建、销毁、版本信息：
-
-| 地址 | 我在 IDA 里的命名 | 作用 |
-|---|---|---|
-| `0x10001100` | `DesktopCapture_CreateFromFILE` | 用 `FILE*` 作为日志参数创建采集对象 |
-| `0x100011B0` | `DesktopCapture_CreateFromLogPath` | 用日志路径创建采集对象 |
-| `0x10001260` | `DesktopCapture_Destroy` | 销毁采集对象 |
-| `0x10001280` | `DesktopCapture_GetVersion` | 获取版本信息 |
-
-原始导出名是 C++ 修饰名，例如：
+本次分析的程序目录为：
 
 ```text
-?CreateDesktopCapture@DesktopCapture@@SAPAV1@IV?$vector@IV?$allocator@I@std@@@std@@PAU_iobuf@@@Z
-?CreateDesktopCapture@DesktopCapture@@SAPAV1@IV?$vector@IV?$allocator@I@std@@@std@@PAD@Z
-?DestroyDesktopCapture@DesktopCapture@@SAXAAPAV1@@Z
-?GetVersion@DesktopCapture@@SAXPADG@Z
+D:\chaoxing Exam
 ```
 
-## 4. 整体流程
+主要关注和屏幕画面采集、编码、封装、输出相关的组件。实际分析下来，和这条链路关系最密切的是下面几个文件：
 
-我看到的主流程大概是这样：
+| 文件 | SHA256 | 角色 |
+| --- | --- | --- |
+| `DesktopCapture.dll` | `b8af91b25056282cb5807eab901485fd82bf386095e7ad544436e17de4696c04` | 屏幕采集 |
+| `MediaMixer.dll` | `dd9c9eac4511d341c74ee5baa3d82984e7a4f951f7d88caa7f2bff3b985b23fc` | 采集对象创建、音视频输入管理 |
+| `MCUControl.dll` | `84efdbff979446a22eac76ce21cf52d9e5a8de621bbf9363ab44f456af1de8f6` | 媒体引擎控制，负责输入、混流、输出、封装调度 |
+| `MediaEncoder.dll` | `f21c7fae37d751601cbd06d1ea95d1111d519ed7fc377a10b7c94b92ebb04a2a` | 编码 |
+| `VideoMixer.dll` | `4e2d204c33b4433610d1d8856cbf1cece2ff93abc24b82a8a13b7a940bde8d54` | 视频混流 |
+| `MediaPackage.dll` | `641e5db7703115df0f6dfa6b2d369aa6929e934857784b92428f503bb5dbaf70` | 封装和最终输出 |
+
+主程序 `CXexam.exe` 和目录里的 `CXexam副本.exe` 哈希一致：
 
 ```text
-宿主程序
-  -> 调用 CreateDesktopCapture
-  -> 得到 DesktopCapture / DesktopCaptureImpl 对象
-  -> 调用 Start(data_sink)
-       保存 data_sink
-       启动当前采集器
-       创建后台采集线程
-
-后台线程
-  -> 循环调用当前 capturer 的 CaptureFrame
-  -> 根据 FPS / capInterval sleep
-  -> 直到停止标志被清掉
-
-采集器
-  -> GDI 或 Magnification 方式采集画面
-  -> 封装成 MediaFrame
-  -> 通过回调交给 sink
+8131252bd0f848175154cf18495003bcd1b342a2c01c7db7e8602f802166e364
 ```
 
-几个比较关键的函数：
+## 2. 总体结论
 
-| 地址 | 函数 | 说明 |
-|---|---|---|
-| `0x100090F0` | `RKCloud_DesktopCaptureImpl_ctor_FromFILE` | 构造实现对象 |
-| `0x10009530` | `RKCloud_DesktopCaptureImpl_ctor_FromLogPath` | 另一种构造方式 |
-| `0x10009800` | `RKCloud_DesktopCaptureImpl_SetParam` | 设置参数，里面会按 FPS 算采集间隔 |
-| `0x10009A80` | `RKCloud_DesktopCaptureImpl_Start` | 保存 `data_sink`，启动采集线程 |
-| `0x10009EA0` | `RKCloud_DesktopCaptureImpl_Stop` | 停止采集 |
-| `0x1000A050` | `RKCloud_DesktopCaptureImpl_CaptureThread` | 后台采集线程 |
-| `0x1000A370` | `RKCloud_DesktopCaptureImpl_SelectSource` | 选择采集源 |
-| `0x1000A6F0` | `RKCloud_DesktopCaptureImpl_GetSourceList` | 获取显示器/采集源列表 |
-| `0x1000AAD0` | `RKCloud_DesktopCaptureImpl_SwitchCapturerIfNeeded` | 根据情况切换 GDI / MAG 采集器 |
+这套程序不是简单地“定时保存一张截图再上传”，而是一条完整的屏幕媒体流链路。
 
-## 5. GDI 采集路径
+从逆向结果看，屏幕画面先由 `DesktopCapture.dll` 抓取成帧，然后进入 `MediaMixer.dll`，再转入 `MCUControl.dll` 的媒体引擎。后面会经过混流、编码、封装，最后由 `MediaPackage.dll` 写到一个运行时传入的 `outpath`。
 
-GDI 路径比较直接，就是传统的桌面 DC + 内存 DC + bitmap。
-
-关键函数：
-
-| 地址 | 函数 | 说明 |
-|---|---|---|
-| `0x10001F90` | `RKCloud_ScreenGDICapturer_ctor` | GDI capturer 构造函数 |
-| `0x10002460` | `RKCloud_ScreenGDICapturer_Start` | 启动 GDI 采集器 |
-| `0x10002AB0` | `RKCloud_ScreenGDICapturer_SelectSource` | 选择显示器 |
-| `0x10002F20` | `RKCloud_ScreenGDICapturer_CaptureFrame` | 准备 bitmap，然后调用实际抓屏函数 |
-| `0x100026C0` | `RKCloud_ScreenGDICapturer_CaptureImage_BitBlt` | 真正的 GDI 抓屏逻辑 |
-| `0x100033D0` | `RKCloud_ScreenGDICapturer_InitGDI` | 初始化 GDI 资源 |
-
-`0x100026C0` 里能看到比较明确的抓屏证据：
-
-- `BitBlt(..., SRCCOPY)`
-- `GetDIBits`
-- `GetCursorInfo`
-- `CopyIcon`
-- `GetIconInfo`
-- `DrawIconEx`
-
-所以 GDI 路径不仅抓屏幕，还会尝试把鼠标指针画到帧里面。
-
-## 6. Magnification 采集路径
-
-第二条路径是 Windows Magnification API。这里不是静态导入 `Magnification.dll`，而是运行时加载，然后用 `GetProcAddress` 解析函数。
-
-关键函数：
-
-| 地址 | 函数 | 说明 |
-|---|---|---|
-| `0x10003E70` | `RKCloud_ScreenMAGCapturer_dtor` | MAG capturer 析构 |
-| `0x100043B0` | `RKCloud_ScreenMAGCapturer_Start` | 启动 MAG 采集器 |
-| `0x10004620` | `RKCloud_ScreenMAGCapturer_SelectSource` | 选择显示器 |
-| `0x10004A80` | `RKCloud_ScreenMAGCapturer_CaptureFrame` | MAG 主采集流程 |
-| `0x10005090` | `RKCloud_ScreenMAGCapturer_SetExcludeWindowList` | 设置排除窗口列表 |
-| `0x10005240` | `RKCloud_ScreenMAGCapturer_LoadMagnification` | 加载并解析 Magnification API |
-| `0x10005660` | `RKCloud_ScreenMAGCapturer_InitMagnifierWindow` | 创建 Magnifier 窗口 |
-| `0x10005FD0` | `RKCloud_ScreenMAGCapturer_Capture_MagSetWindowSource` | 调 `MagSetWindowSource` 触发采集 |
-| `0x10006340` | `RKCloud_MAG_ImageScalingCallback` | MAG 回调，里面创建 `MediaFrame` |
-
-`0x10005240` 解析的 API 包括：
+我现在能确认的链路如下：
 
 ```text
-MagInitialize
-MagUninitialize
-MagSetWindowSource
-MagSetWindowFilterList
-MagSetImageScalingCallback
-MagShowSystemCursor
+DesktopCapture.dll
+    |
+    v
+MediaMixer.dll
+    |
+    v
+MCUControl.dll
+    |
+    v
+VideoMixer.dll / MediaEncoder.dll
+    |
+    v
+MediaPackage.dll
+    |
+    v
+outpath: 文件路径或 FFmpeg 支持的 URL
 ```
 
-这条路径还有一个比较重要的点：它支持排除窗口列表，也就是 `MagSetWindowFilterList` 那一类能力。
+这里的 `outpath` 比较关键。它不是在 DLL 字符串里硬编码的固定地址，而是运行时传进 `MediaPackageImpl_Init` 的参数。也就是说，静态文件里看不到最终后台地址，不代表没有上传，只能说明上传地址不是直接写死在这些 DLL 里。
 
-## 7. 采集到的画面传到哪
+## 3. 屏幕采集方式
 
-这是我重点看的地方。
+`DesktopCapture.dll` 是这条链路里真正负责屏幕采集的模块。
 
-结论：画面没有在这个 DLL 内直接上传。它会传给宿主程序传入的回调对象。
-
-最终分发函数是：
-
-| 地址 | 函数 |
-|---|---|
-| `0x1000ACA0` | `RKCloud_FrameCallback_FlipVerticalAndDispatch` |
-
-这个函数里做了几件事：
-
-1. 参数里有 `frame_desc` 和 `shared_frame_ctrl`
-2. 如果标志位要求垂直翻转，就按 stride 交换 scanline
-3. 最后调用 `this + 0x0C` 位置保存的 callback 对象
-4. `this + 0x08` 是 source id
-5. `frame_desc` 和 shared frame control block 会继续传给 callback
-
-简化后的数据流：
+它导入了这些典型 GDI 抓屏 API：
 
 ```text
-GDI:
-BitBlt / GetDIBits
-  -> RKCloud_MediaFrame_InitFromPixels
-  -> capturer callback
-  -> RKCloud_FrameCallback_FlipVerticalAndDispatch
-  -> 宿主程序 data_sink
-
-MAG:
-MagSetImageScalingCallback
-  -> RKCloud_MAG_ImageScalingCallback
-  -> RKCloud_MediaFrame_InitFromPixels
-  -> RKCloud_AsyncFrameQueue_PushSharedFrame
-  -> CopyLatestFrameLocked
-  -> RKCloud_FrameCallback_FlipVerticalAndDispatch
-  -> 宿主程序 data_sink
+USER32.dll!GetDC
+GDI32.dll!CreateCompatibleBitmap
+GDI32.dll!BitBlt
 ```
 
-所以如果要继续追“是否上传”，下一步不应该只盯这个 DLL，而是去宿主 EXE 里找：
-
-- 谁调用了 `CreateDesktopCapture`
-- 谁调用了 `Start(data_sink)`
-- `data_sink` 的 vtable 指向哪里
-- sink 收到 `MediaFrame` 后有没有编码、压缩、网络发送或写文件
-
-## 8. 显示器枚举和 source list
-
-显示器枚举相关函数：
-
-| 地址 | 函数 | 说明 |
-|---|---|---|
-| `0x10007130` | `RKCloud_BuildMonitorSourceList_EnumDisplayMonitors` | 构建显示器列表 |
-| `0x10006D20` | `RKCloud_MonitorEnumProc` | `EnumDisplayMonitors` 回调 |
-| `0x10007350` | `RKCloud_AdjustMonitorRectFromHandle` | 用 `GetMonitorInfoW` 修正 RECT |
-| `0x10007320` | `RKCloud_FreeMonitorSourceVector` | 释放 source vector |
-| `0x10006AA0` | `RKCloud_WideStringToUtf8` | 显示器名称转 UTF-8 |
-
-相关 API：
+相关字符串也很直接：
 
 ```text
-EnumDisplayMonitors
-GetMonitorInfoW
-EnumDisplayDevicesW
-SystemParametersInfoW
-```
-
-## 9. 关键字符串
-
-这些字符串对定位样本比较有用：
-
-```text
-D:\RKChaoXing\MediaRecoder\x86\Release\DesktopCapture.pdb
-RKCloud::ScreenGDICapturer::Start
+RKCloud::ScreenGDICapturer::Capture
 RKCloud::ScreenGDICapturer::SelectSource
-RKCloud::ScreenGDICapturer::CaptureFrame
-RKCloud::ScreenMAGCapturer::Start
-RKCloud::ScreenMAGCapturer::Load
-RKCloud::ScreenMAGCapturer::Capture
-RKCloud::DesktopCaptureImpl::Start
-[DesktopCaptureImpl]: Current use cap type = %d(1:kScreenRtc;2:kScreenMag).
+[DesktopCapture::GDI]: BitBlt failed ...
+[DesktopCapture::GDI]: CaptureImage m_hdcMemDC m_hdcScreen m_hDesktopWnd is NULL.
 ```
 
-还有一些 MSVC STL 字符串，比如：
+所以这部分基本可以确定是 GDI 截屏路线，不是浏览器截图，也不是摄像头画面，更不是单纯检测窗口标题。
+
+### 3.1 抓的是哪块屏幕
+
+从 `MediaMixer.dll` 反推调用逻辑看，它会先让 `DesktopCapture.dll` 枚举屏幕源，然后根据传入参数里的 `screen_index` 选择其中一个源。
+
+关键函数：
 
 ```text
-vector<T> too long
-string too long
-deque<T> too long
+MediaMixerImpl_CreateDesktopCapture @ 0x10004AB0
 ```
 
-这些更多是编译器/运行库痕迹，不是业务逻辑。
-
-## 10. 地址和入口特征码
-
-这些入口字节是从当前 DLL 文件里直接按 PE 节表取出来的。适合同版本定位，不适合作为跨版本强特征。
-
-| 地址 | 函数 | 前 24 字节 |
-|---|---|---|
-| `0x10001100` | `DesktopCapture_CreateFromFILE` | `55 8B EC 6A FF 68 D7 CC 00 10 64 A1 00 00 00 00 50 83 EC 08 56 A1 08 20` |
-| `0x100011B0` | `DesktopCapture_CreateFromLogPath` | `55 8B EC 6A FF 68 D7 CC 00 10 64 A1 00 00 00 00 50 83 EC 08 56 A1 08 20` |
-| `0x100026C0` | `RKCloud_ScreenGDICapturer_CaptureImage_BitBlt` | `55 8B EC 6A FF 68 E2 CD 00 10 64 A1 00 00 00 00 50 B8 E4 18 00 00 E8 05` |
-| `0x10002F20` | `RKCloud_ScreenGDICapturer_CaptureFrame` | `55 8B EC 6A FF 68 1B CE 00 10 64 A1 00 00 00 00 50 B8 A8 19 00 00 E8 A5` |
-| `0x10004A80` | `RKCloud_ScreenMAGCapturer_CaptureFrame` | `55 8B EC 6A FF 68 46 CF 00 10 64 A1 00 00 00 00 50 B8 78 1A 00 00 E8 45` |
-| `0x10005240` | `RKCloud_ScreenMAGCapturer_LoadMagnification` | `55 8B EC B8 98 19 00 00 E8 93 76 00 00 A1 08 20 01 10 33 C5 89 45 FC 56` |
-| `0x10006340` | `RKCloud_MAG_ImageScalingCallback` | `55 8B EC 6A FF 68 B7 CF 00 10 64 A1 00 00 00 00 50 83 EC 0C 53 56 57 A1` |
-| `0x1000A050` | `RKCloud_DesktopCaptureImpl_CaptureThread` | `55 8B EC 83 E4 F0 B8 58 31 00 00 E8 80 28 00 00 A1 08 20 01 10 33 C4 89` |
-| `0x1000ACA0` | `RKCloud_FrameCallback_FlipVerticalAndDispatch` | `55 8B EC 6A FF 68 A0 D3 00 10 64 A1 00 00 00 00 50 83 EC 1C 53 56 57 A1` |
-
-## 11. API 特征
-
-如果从行为/API 角度识别它，我会重点看下面这些组合。
-
-GDI 抓屏：
+这里用到的参数偏移：
 
 ```text
-BitBlt
-GetDIBits
-CreateCompatibleBitmap
-CreateCompatibleDC
-DrawIconEx
-GetCursorInfo
+param + 24 = screen_index
 ```
 
-Magnification 抓屏：
+DesktopCapture 里的日志也有类似内容：
 
 ```text
-Magnification.dll
-MagInitialize
-MagSetWindowSource
-MagSetWindowFilterList
-MagSetImageScalingCallback
-MagShowSystemCursor
+SelectSource srcId(%d), monitor(%s)-{...}
+SelectSource srcId(%d), src monitor(%s)-{...} Real Width=%d Height=%d
 ```
 
-显示器枚举：
+所以它不是无差别抓所有显示器，而是选择某个显示器/屏幕源。实际抓主屏还是副屏，取决于上层传入的 `screen_index`。
+
+## 4. 采集频率
+
+采集频率不是写死在 `MediaMixer.dll` 里的，而是由参数控制。
+
+`MediaMixerImpl_SetParam` 读取 `param+12` 作为 FPS，并限制范围：
 
 ```text
-EnumDisplayMonitors
-GetMonitorInfoW
-EnumDisplayDevicesW
+MediaMixerImpl_SetParam @ 0x10002E10
+
+param + 12 = fps
+fps 被限制在 1..25
 ```
 
-## 12. YARA 规则草稿
+前面对 `DesktopCapture.dll` 的分析里也能看到，最终会换算成微秒间隔：
 
-这个规则主要用于识别这个组件或同系列构建。实际投产前还要拿样本库测一下误报。
-
-```yara
-rule Win32_DesktopCapture_RKCloud_Component
-{
-    meta:
-        description = "Detects RKCloud/ChaoXing DesktopCapture.dll screen capture component"
-        sha256 = "b8af91b25056282cb5807eab901485fd82bf386095e7ad544436e17de4696c04"
-        author = "reverse notes"
-        date = "2026-06-10"
-
-    strings:
-        $pdb = "D:\\RKChaoXing\\MediaRecoder\\x86\\Release\\DesktopCapture.pdb" ascii
-        $gdi1 = "RKCloud::ScreenGDICapturer::CaptureFrame" ascii
-        $gdi2 = "RKCloud::ScreenGDICapturer::SelectSource" ascii
-        $mag1 = "RKCloud::ScreenMAGCapturer::Capture" ascii
-        $mag2 = "RKCloud::ScreenMAGCapturer::Load" ascii
-        $impl = "RKCloud::DesktopCaptureImpl::Start" ascii
-        $captype = "[DesktopCaptureImpl]: Current use cap type = %d(1:kScreenRtc;2:kScreenMag)." ascii
-        $fmt = "%s , %s line %d: %s\\n" ascii
-
-    condition:
-        uint16(0) == 0x5A4D and
-        3 of ($pdb, $gdi*, $mag*, $impl, $captype, $fmt)
-}
+```text
+capInterval_us = 1000000 / fps
 ```
 
-## 13. 我对这个 DLL 的判断
+换算一下：
 
-这个 DLL 的定位比较明确：它就是一个桌面采集模块。它实现了 GDI 和 Magnification 两套采集方式，支持显示器枚举、选择采集源、采集鼠标指针、排除窗口列表和后台线程定时采集。
+| FPS | 采集间隔 |
+| --- | --- |
+| 1 | 约 1 秒一帧 |
+| 5 | 约 200 ms 一帧 |
+| 15 | 约 66.7 ms 一帧 |
+| 25 | 约 40 ms 一帧 |
 
-从目前这个 DLL 本身看，没看到直接外传。帧数据最终通过虚函数回调交给宿主程序，所以真正敏感的部分应该在宿主程序的 sink 里。
+所以屏幕采集源头是周期性帧采集。它不是毫无间隔地持续复制像素，但后续会把这些帧当成视频帧处理。FPS 高的时候，后台看到的效果就接近普通屏幕录像。
 
-后续如果继续分析，我会优先从这几个地方下断点：
+## 5. MediaMixer.dll 分析
 
-| 断点 | 用途 |
-|---|---|
-| `0x100026C0` | GDI 实际抓屏点 |
-| `0x10006340` | MAG 回调拿到画面的地方 |
-| `0x100039B0` | MAG 帧进入异步队列 |
-| `0x1000ACA0` | 最终回调给宿主 sink |
-| `BitBlt` | GDI 抓屏 API |
-| `GetDIBits` | 像素提取 API |
-| `MagSetWindowSource` | MAG 触发采集 |
-| `MagSetImageScalingCallback` | MAG 设置帧回调 |
+`MediaMixer.dll` 是屏幕采集对象和媒体引擎之间的中间层。它自己不负责网络，也不直接编码。
 
-如果要继续确认“画面最终发到哪”，下一步应该分析宿主 EXE，而不是继续只看这个 DLL。
+关键导入：
 
+```text
+DesktopCapture.dll!CreateDesktopCapture
+DesktopCapture.dll!DestroyDesktopCapture
+DesktopCapture.dll!GetVersion
+LoopbackCapture.dll!CreateLoopbackCapture
+LoopbackCapture.dll!DestroyLoopbackCapture
+MCUControl.dll!CreateMCUControlObj
+MCUControl.dll!DestroyMCUControlObj
+```
+
+### 5.1 关键函数
+
+| 地址 | 名称 | 说明 |
+| --- | --- | --- |
+| `0x10002E10` | `MediaMixerImpl_SetParam` | 主配置函数 |
+| `0x10004AB0` | `MediaMixerImpl_CreateDesktopCapture` | 创建屏幕采集对象 |
+| `0x10004060` | `MediaMixerImpl_OnVideoFrame` | 屏幕帧回调 |
+| `0x10003E80` | `MediaMixerImpl_ForwardFrameToMcu` | 把帧转给 MCUControl |
+| `0x10005280` | `MediaMixerImpl_CreateLoopbackCapture` | 创建音频采集对象 |
+
+### 5.2 SetParam 参数
+
+`MediaMixerImpl_SetParam` 里可以确认这些参数：
+
+| 偏移 | 含义 |
+| --- | --- |
+| `+0` | 视频码率，限制到 `800000..4000000` |
+| `+4` | 宽度 |
+| `+8` | 高度 |
+| `+12` | FPS，限制到 `1..25` |
+| `+16` | 质量/GOP 类参数，最大限制到 `16` |
+| `+20` | 是否创建采集对象 |
+| `+24` | 屏幕源索引 |
+| `+28` | 传给 DesktopCapture 的参数 |
+
+这一步还会配置音频参数。默认音频参数为：
+
+```text
+channels      = 2
+sample_rate   = 44100
+bitrate       = 128000
+frame_samples = 1024
+bits/sample   = 16
+```
+
+### 5.3 画面帧如何进入 MCUControl
+
+画面帧进入 `MediaMixer.dll` 的位置是：
+
+```text
+MediaMixerImpl_OnVideoFrame @ 0x10004060
+```
+
+函数里会递增视频帧计数，并在未暂停/未丢弃的情况下继续转发：
+
+```text
+MediaMixerImpl_OnVideoFrame
+  -> MediaMixerImpl_ForwardFrameToMcu @ 0x10003E80
+  -> MCUControl vtable + 72
+```
+
+`MediaMixer.dll` 里没有发现 socket、WinHTTP、WinINet、libcurl 之类直接网络发送调用。这里的职责就是收帧和转交。
+
+## 6. MCUControl.dll 分析
+
+`MCUControl.dll` 是这套媒体引擎的核心调度层。它导入了：
+
+```text
+VideoMixer.dll
+AudioMixer.dll
+MediaEncoder.dll
+MediaPackage.dll
+MediaDecoder.dll
+FontPicture.dll
+```
+
+它自身也没有直接网络导入，更多是把帧送进输入、混流、编码、封装这些内部对象。
+
+### 6.1 MCUControl 虚表对应关系
+
+`MCUControlImpl` 主虚表位置：
+
+```text
+0x10024A58
+```
+
+`MediaMixer.dll` 调用的几个关键虚表槽：
+
+| 虚表偏移 | 实际函数 | 地址 | 说明 |
+| --- | --- | --- | --- |
+| `+72` | `MCUControlImpl_PushData` | `0x1000E300` | 接收 MediaMixer 转来的帧 |
+| `+76` | `MCUControlImpl_AddMixerInput` | `0x1000EBC0` | 添加混流输入 |
+| `+80` | `MCUControlImpl_RemoveMixerInput` | `0x10010480` | 移除混流输入 |
+
+### 6.2 帧进入后的内部路径
+
+从字符串和反编译交叉验证后，帧在 MCUControl 里的路径大致是：
+
+```text
+MCUControlImpl_PushData @ 0x1000E300
+  -> InputOwner_PushData @ 0x10003950
+  -> InputOwner_OnDecodedFrame @ 0x10003D40
+  -> MixerOwner_OnVidMixerFrame @ 0x1001B7D0
+  -> OutputOwner_OnEncodedFrame @ 0x1001EB50
+  -> PackageOwner_OnPackagedFrame @ 0x10021240
+```
+
+相关函数已经在 IDA 里重命名并加了注释。
+
+从命名和调用关系看，这里已经不是“截图”层面，而是在按媒体帧处理：输入、解码/转换、混流、编码输出、封装。
+
+## 7. MediaPackage.dll 分析
+
+`MediaPackage.dll` 是最后比较关键的一层，因为这里开始出现实际输出格式和写帧调用。
+
+它导入了 FFmpeg 的封装相关函数：
+
+```text
+avformat_alloc_output_context2
+avio_open
+avformat_write_header
+av_interleaved_write_frame
+av_write_trailer
+```
+
+### 7.1 关键函数
+
+| 地址 | 名称 | 说明 |
+| --- | --- | --- |
+| `0x10006EF0` | `MediaPackageImpl_Init` | 初始化输出，打开 outpath |
+| `0x10006BD0` | `MediaPackageImpl_WriteRtmpHeader` | 写 RTMP header |
+| `0x10008640` | `MediaPackageImpl_PackageThread` | 封装线程 |
+| `0x10009640` | `MediaPackageImpl_WriteVideo` | 写视频 packet |
+| `0x100099F0` | `MediaPackageImpl_WriteAudio` | 写音频 packet |
+
+### 7.2 outpath 位置
+
+`MediaPackageImpl_Init` 里可以看到，输出目标来自参数：
+
+```text
+option + 14 = 输出类型
+option + 15 = outpath 字符串
+```
+
+核心逻辑：
+
+```c
+avformat_alloc_output_context2(this + 496, 0, format, option + 15);
+avio_open(formatCtx->pb, option + 15, 2);
+```
+
+这里的 `option+15` 就是最终输出路径。它可能是本地文件路径，也可能是 FFmpeg 支持的 URL，比如 RTMP/RTSP。
+
+### 7.3 支持的输出类型
+
+从 `MediaPackageImpl_Init` 的分支和日志看，支持这些格式：
+
+| type | 格式 |
+| --- | --- |
+| `1` | M3U8 |
+| `2` | MP4 |
+| `3` | MKV |
+| `5` | RTMP，内部 format 使用 `flv` |
+| `6` | RTSP，内部 format 使用 `rtsp` |
+
+相关日志：
+
+```text
+Write M3U8 hearder, type=%d outpath=%s
+Write MP4 hearder, type=%d outpath=%s
+Write MKV hearder, type=%d outpath=%s
+Write RTMP hearder, type=%d outpath=%s
+Write RTSP hearder, type=%d outpath=%s
+```
+
+### 7.4 RTMP 输出
+
+`MediaPackageImpl_WriteRtmpHeader @ 0x10006BD0` 里有非常明确的 RTMP 初始化参数：
+
+```c
+av_dict_set(&dict, "live", "1", 0);
+av_dict_set(&dict, "timeout", "5", 0);
+avformat_write_header(formatCtx, &dict);
+```
+
+这说明如果上层选择 RTMP 输出，它会按直播流方式写 header，超时时间为 5。
+
+### 7.5 视频帧最终写出
+
+视频帧最终写出点在：
+
+```text
+MediaPackageImpl_WriteVideo @ 0x10009640
+```
+
+关键调用：
+
+```c
+av_packet_rescale_ts(pkt, ...);
+av_interleaved_write_frame(formatCtx, pkt);
+```
+
+音频同理：
+
+```text
+MediaPackageImpl_WriteAudio @ 0x100099F0
+```
+
+也就是说，后台如果接收的是 RTMP/RTSP 流，看到的是已经编码并封装过的视频流，而不是一张张图片文件。
+
+## 8. 最终传输形态判断
+
+从现有逆向结果看，最终传输形态可以这样描述：
+
+```text
+源头：周期性屏幕帧
+中间：视频帧 / 编码 packet
+末端：视频流或视频容器
+```
+
+更直白一点：
+
+- 源头确实是一帧一帧抓屏。
+- 但它不是把截图单独作为图片上传。
+- 后面会走视频编码和封装。
+- 最终更接近屏幕录像/直播流。
+
+如果 FPS 比较低，比如 1 FPS，后台看到的是比较稀疏的画面变化；如果 FPS 是 15 或 25，后台看到的就基本是连贯屏幕视频。
+
+## 9. 是否能看到每一秒做了什么
+
+能看到到什么程度，取决于实际 FPS。
+
+如果 FPS 是 1：
+
+```text
+每秒大约一帧
+```
+
+这种情况下，后台可以看到每秒采样点附近的屏幕状态，但发生在两帧之间的快速变化有可能漏掉。
+
+如果 FPS 是 15 或 25：
+
+```text
+66.7 ms 一帧或 40 ms 一帧
+```
+
+这就已经接近普通视频流，基本能还原连续操作过程。
+
+所以结论是：它不是无限精度地记录每一个瞬间，但在常见 FPS 下，足够还原考试期间屏幕上的主要操作过程。
+
+## 10. 是否有硬编码后台地址
+
+我用字符串扫描看了这些文件：
+
+```text
+CXexam.exe
+CXexam副本.exe
+DesktopCapture.dll
+MediaMixer.dll
+MCUControl.dll
+MediaPackage.dll
+```
+
+没有发现硬编码的：
+
+```text
+rtmp://
+rtsp://
+明确业务上传域名
+```
+
+目前能确认的是：
+
+```text
+MediaPackageImpl_Init @ 0x10006EF0
+option + 15 = outpath
+```
+
+也就是说，最终地址更可能是运行时配置、接口返回或上层逻辑拼出来后传进去的，而不是直接写死在这些 DLL 里。
+
+如果后面要确认真实后台地址，最准确的位置不是继续搜字符串，而是运行时看：
+
+```text
+MediaPackageImpl_Init(option)
+option + 14 = 输出类型
+option + 15 = outpath
+```
+
+## 11. 关键地址汇总
+
+### DesktopCapture / MediaMixer
+
+| 地址 | 函数 | 说明 |
+| --- | --- | --- |
+| `0x10002E10` | `MediaMixerImpl_SetParam` | 设置 FPS、码率、分辨率、是否创建采集 |
+| `0x10004AB0` | `MediaMixerImpl_CreateDesktopCapture` | 创建并配置屏幕采集 |
+| `0x10004060` | `MediaMixerImpl_OnVideoFrame` | 视频帧回调 |
+| `0x10003E80` | `MediaMixerImpl_ForwardFrameToMcu` | 转给 MCUControl |
+
+### MCUControl
+
+| 地址 | 函数 | 说明 |
+| --- | --- | --- |
+| `0x1000E300` | `MCUControlImpl_PushData` | 接收 MediaMixer 转来的帧 |
+| `0x10003950` | `InputOwner_PushData` | 输入帧处理 |
+| `0x10003D40` | `InputOwner_OnDecodedFrame` | 解码后回调 |
+| `0x1001B7D0` | `MixerOwner_OnVidMixerFrame` | 视频混流帧 |
+| `0x1001EB50` | `OutputOwner_OnEncodedFrame` | 编码后帧 |
+| `0x10021240` | `PackageOwner_OnPackagedFrame` | 封装后帧 |
+| `0x1000CD70` | `MCUControlImpl_CreatePackage` | 创建封装输出 |
+
+### MediaPackage
+
+| 地址 | 函数 | 说明 |
+| --- | --- | --- |
+| `0x10006EF0` | `MediaPackageImpl_Init` | 初始化输出，读取 outpath |
+| `0x10006BD0` | `MediaPackageImpl_WriteRtmpHeader` | 写 RTMP header |
+| `0x10008640` | `MediaPackageImpl_PackageThread` | 封装线程 |
+| `0x10009640` | `MediaPackageImpl_WriteVideo` | 写视频 packet |
+| `0x100099F0` | `MediaPackageImpl_WriteAudio` | 写音频 packet |
+
+## 12. 特征码
+
+### MediaMixerImpl_SetParam
+
+地址：
+
+```text
+MediaMixer.dll + 0x2E10
+```
+
+特征：
+
+```text
+55 8B EC 6A ? 68 ? ? ? ? 64 A1 ? ? ? ? 50 B8 ? ? ? ? E8 ? ? ? ? A1 ? ? ? ? 33 C5 89 45 ? 56 57 50 8D 45 ? 64 A3 ? ? ? ? 8B F1 89 B5
+```
+
+### MediaMixerImpl_CreateDesktopCapture
+
+地址：
+
+```text
+MediaMixer.dll + 0x4AB0
+```
+
+特征：
+
+```text
+55 8B EC 6A ? 68 ? ? ? ? 64 A1 ? ? ? ? 50 B8 ? ? ? ? E8 ? ? ? ? A1 ? ? ? ? 33 C5 89 45 ? 53 56 57 50 8D 45 ? 64 A3 ? ? ? ? 8B D9 8B 45
+```
+
+### MediaPackageImpl_WriteVideo
+
+地址：
+
+```text
+MediaPackage.dll + 0x9640
+```
+
+定位字符串：
+
+```text
+RKCloud::MediaPackageImpl::WriteVideo
+```
+
+关键调用：
+
+```text
+av_interleaved_write_frame
+```
+
+### MediaPackageImpl_WriteRtmpHeader
+
+地址：
+
+```text
+MediaPackage.dll + 0x6BD0
+```
+
+定位字符串：
+
+```text
+RKCloud::MediaPackageImpl::WriteRtmpHeader
+```
+
+关键常量：
+
+```text
+live = 1
+timeout = 5
+```
+
+## 13. IDA 标注情况
+
+这次分析过程中，已经把主要语义写进 IDA：
+
+```text
+D:\chaoxing Exam\MediaMixer.dll.i64
+D:\chaoxing Exam\MCUControl.dll.i64
+D:\chaoxing Exam\MediaPackage.dll.i64
+```
+
+写入内容包括：
+
+- 关键函数重命名
+- 函数原型
+- 参数偏移说明
+- 屏幕帧链路注释
+- 伪代码级语义说明
+
+后面继续看 IDA 的时候，可以直接从这些函数名往下跳，不用重新从 `sub_xxx` 猜。
+
+## 14. 还不能静态确认的内容
+
+目前还有两个值不能只靠静态 DLL 确认：
+
+1. 实际 FPS  
+   需要看运行时传给 `MediaMixerImpl_SetParam` 的 `param+12`。
+
+2. 实际输出地址  
+   需要看运行时传给 `MediaPackageImpl_Init` 的 `option+15`。
+
+这两个不是“不存在”，而是没有硬编码在当前分析到的 DLL 里。它们更像是由上层程序在运行时传入。
+
+## 15. 总结
+
+这套屏幕采集链路的设计比较完整：先用 GDI 抓屏，再按媒体流方式处理，最后封装成视频输出。它不是简单截图上传，也不是只做本地检测。
+
+比较准确的描述应该是：
+
+```text
+按 FPS 周期采集屏幕画面，
+再编码封装为视频流或视频文件，
+最终写到运行时指定的 outpath。
+```
+
+如果输出类型是 RTMP 或 RTSP，那么后台拿到的就是连贯视频流；如果输出类型是 MP4/M3U8/MKV，那就是本地或远端文件/分片形式的视频封装。无论哪种，最终形态都不是单张图片，而是视频。
